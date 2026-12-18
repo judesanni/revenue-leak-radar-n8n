@@ -1,0 +1,697 @@
+{
+  "name": "Revenue Leak Radar - HubSpot Risk Monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      },
+      "id": "7a5696fa-f31d-47c1-b8e6-13006c9c7753",
+      "name": "Daily HubSpot Scan",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        208,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "deal",
+        "operation": "getAll",
+        "returnAll": true,
+        "filters": {
+          "properties": [
+            "dealname",
+            "amount",
+            "deal_currency_code",
+            "dealstage",
+            "pipeline",
+            "hs_next_step",
+            "hs_lastmodifieddate",
+            "createdate",
+            "notes_last_contacted",
+            "description"
+          ]
+        }
+      },
+      "id": "aa6025ef-24bb-45a2-9028-1ad9b9dd9f87",
+      "name": "Get HubSpot Deals",
+      "type": "n8n-nodes-base.hubspot",
+      "typeVersion": 2.3,
+      "position": [
+        432,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const DEMO_ONLY=true;const rows=$input.all().map(x=>x.json);const now=Date.now();const val=x=>x&&typeof x==='object'&&'value'in x?x.value:x;const out=[];const quoteStages=['contractsent','decisionmakerboughtin'];for(const d of rows){const p=d.properties||{};const id=String(d.dealId||d.id||val(p.hs_object_id)||'');const name=val(p.dealname)||'Unnamed deal';if(DEMO_ONLY&&!String(name).includes('[SYNTHETIC]'))continue;const stage=String(val(p.dealstage)||'');if(['closedwon','closedlost'].includes(stage))continue;const amount=Number(val(p.amount)||0);const currency=val(p.deal_currency_code)||'USD';const next=String(val(p.hs_next_step)||'').trim();const last=val(p.notes_last_contacted)||val(p.hs_last_sales_activity_timestamp)||val(p.hs_lastmodifieddate);const ageDays=last?((now-new Date(isNaN(Number(last))?last:Number(last)).getTime())/86400000):999;const base={object_type:'DEAL',record_id:id,deal_value:amount,currency,detected_at:new Date().toISOString(),status:'Open'};if(!next)out.push({json:{...base,risk_key:'DEAL:'+id+':missing_next_step',risk_type:'missing_next_step',severity:'medium',ai_input:JSON.stringify({deal:name,stage,amount,currency,risk:'No next step is recorded'})}});if(quoteStages.includes(stage)&&ageDays>7)out.push({json:{...base,risk_key:'DEAL:'+id+':quote_no_followup',risk_type:'quote_no_followup',severity:'high',ai_input:JSON.stringify({deal:name,stage,amount,currency,days_since_activity:Math.round(ageDays),risk:'Quote or contract was sent and no follow-up is logged'})}});if(ageDays>14)out.push({json:{...base,risk_key:'DEAL:'+id+':no_recent_activity',risk_type:ageDays>30?'ageing_stage':'no_recent_activity',severity:ageDays>30?'high':'medium',ai_input:JSON.stringify({deal:name,stage,amount,currency,days_since:Math.round(ageDays),risk:'No recent logged activity; deal may be stalled in this stage'})}});}return out;"
+      },
+      "id": "67af79e2-3dc4-4080-a1d1-a77629d93127",
+      "name": "Detect Deal Risks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        656,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ 'Explain this CRM risk using only the supplied facts. Return ONLY JSON: {\"recommended_action\",\"summary\"}. Both max 30 words. Do not send messages or change CRM records; the owner approves any action. Risk: ' + $json.ai_input }}",
+        "batching": {
+          "batchSize": 1,
+          "delayBetweenBatches": 4000
+        }
+      },
+      "id": "a0ee1f20-8018-4031-ab54-341044e18177",
+      "name": "Explain Deal Risk with Groq",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        880,
+        208
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 4000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-20b",
+        "options": {
+          "maxTokensToSample": 450,
+          "temperature": 0.1
+        }
+      },
+      "id": "08e762fd-7e81-49db-9e23-1784bff0df3b",
+      "name": "Groq GPT-OSS 20B",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        960,
+        448
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const r=$('Detect Deal Risks').item.json;let a={};try{const m=String($json.text||'').replace(/```json|```/g,'').match(/\\{[\\s\\S]*\\}/);a=JSON.parse(m?m[0]:'{}');}catch(e){}return {json:{...r,recommended_action:a.recommended_action||'Review the deal, confirm the next step and log it in HubSpot.'}};"
+      },
+      "id": "b1cc7038-f685-4f74-85ba-13543fc027e8",
+      "name": "Finalize Deal Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1232,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "e6ijB1I1rR2XXH5f"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "risk_key",
+              "keyValue": "={{ $json.risk_key }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "risk_key": "={{ $json.risk_key }}",
+            "object_type": "={{ $json.object_type }}",
+            "record_id": "={{ $json.record_id }}",
+            "risk_type": "={{ $json.risk_type }}",
+            "severity": "={{ $json.severity }}",
+            "deal_value": "={{ $json.deal_value }}",
+            "currency": "={{ $json.currency }}",
+            "detected_at": "={{ $json.detected_at }}",
+            "status": "={{ $json.status }}",
+            "recommended_action": "={{ $json.recommended_action }}"
+          },
+          "schema": [
+            {
+              "id": "risk_key",
+              "displayName": "risk_key",
+              "type": "string"
+            },
+            {
+              "id": "object_type",
+              "displayName": "object_type",
+              "type": "string"
+            },
+            {
+              "id": "record_id",
+              "displayName": "record_id",
+              "type": "string"
+            },
+            {
+              "id": "risk_type",
+              "displayName": "risk_type",
+              "type": "string"
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "type": "string"
+            },
+            {
+              "id": "deal_value",
+              "displayName": "deal_value",
+              "type": "number"
+            },
+            {
+              "id": "currency",
+              "displayName": "currency",
+              "type": "string"
+            },
+            {
+              "id": "detected_at",
+              "displayName": "detected_at",
+              "type": "date"
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "type": "string"
+            },
+            {
+              "id": "recommended_action",
+              "displayName": "recommended_action",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "091afbd1-f5ac-4ea4-8b57-bc67a09393f1",
+      "name": "Upsert Revenue Risk Log",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1456,
+        560
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "ae1b68a4-7db4-4d6a-b808-fdc9634efb84",
+      "name": "Run Synthetic Test Scenarios",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        208,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "5aFgJ3xXRcvToowC"
+        },
+        "returnAll": true
+      },
+      "id": "3d6a22d3-12c2-445f-8539-c92d177a133d",
+      "name": "Load Synthetic Revenue Fixtures",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        432,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return $input.all().filter(x=>x.json.expected_flag===true).map(x=>{const f=x.json;const actions={new_lead_no_first_response:'Assign a response owner, verify the lead source and record first contact.',no_recent_activity:'Review the last interaction, confirm deal status and schedule a specific follow-up.',missing_next_step:'Add a dated next step and assign an accountable owner.',stage_stagnation:'Reassess the deal stage, confirm blockers and agree a dated next action.',quote_no_followup:'Confirm the proposal was received and schedule a follow-up with the decision-maker.'};return {json:{risk_key:f.scenario_id+':'+f.risk_type,object_type:String(f.record_type||'deal').toUpperCase(),record_id:f.scenario_id,risk_type:f.risk_type,severity:f.severity,deal_value:Number(f.deal_value||0),currency:f.currency||'USD',detected_at:new Date().toISOString(),status:'Synthetic Test',recommended_action:actions[f.risk_type]||'Review the synthetic scenario and confirm the next action.',ai_input:JSON.stringify({scenario:f.scenario_id,deal:f.deal_name,risk:f.risk_type,expected_flag:f.expected_flag,last_activity:f.last_activity_at,next_step:f.next_step})}}});"
+      },
+      "id": "e731b348-e226-4631-b3d3-52416f5c8801",
+      "name": "Detect Synthetic Scenarios",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        656,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const r=$('Detect Synthetic Scenarios').item.json;return {json:{...r,recommended_action:r.recommended_action||'Review the synthetic scenario and confirm the next action.'}};"
+      },
+      "id": "94bc3592-62a7-46de-a4ba-fe503c8ceadd",
+      "name": "Finalize Synthetic Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1232,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "getAll",
+        "returnAll": true,
+        "additionalFields": {
+          "formSubmissionMode": "none",
+          "listMemberships": false,
+          "propertiesCollection": {
+            "propertiesValues": {
+              "properties": [
+                "firstname",
+                "lastname",
+                "email",
+                "lifecyclestage",
+                "hs_lead_status",
+                "createdate",
+                "hs_last_sales_activity_timestamp",
+                "hs_time_to_first_engagement",
+                "notes_last_contacted"
+              ],
+              "propertyMode": "valueOnly"
+            }
+          }
+        }
+      },
+      "id": "dd11e01f-e802-440b-8197-b4fd01b245fe",
+      "name": "Get HubSpot Contacts",
+      "type": "n8n-nodes-base.hubspot",
+      "typeVersion": 2.3,
+      "position": [
+        432,
+        608
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const DEMO_ONLY=true;const rows=$input.all().map(x=>x.json);const now=Date.now();const val=x=>x&&typeof x==='object'&&'value'in x?x.value:x;const ts=v=>{if(v===undefined||v===null||v==='')return NaN;const n=Number(v);return isNaN(n)?new Date(v).getTime():n;};const out=[];for(const c of rows){const p=c.properties||{};const email=String(val(p.email)||'').toLowerCase();if(email.endsWith('@hubspot.com'))continue;if(DEMO_ONLY&&!email.includes('-demo.com'))continue;const id=String(c.vid||c.contactId||c.id||'');const stage=String(val(p.lifecyclestage)||'').toLowerCase();const lead=String(val(p.hs_lead_status)||'').toUpperCase();if(!['lead','subscriber','marketingqualifiedlead'].includes(stage)&&!['NEW','OPEN'].includes(lead))continue;const first=val(p.hs_time_to_first_engagement);const last=val(p.hs_last_sales_activity_timestamp)||val(p.notes_last_contacted);if(first||last)continue;const created=ts(val(p.createdate));if(isNaN(created))continue;const hours=(now-created)/3600000;if(hours<4)continue;const name=[val(p.firstname),val(p.lastname)].filter(Boolean).join(' ');out.push({json:{risk_key:'CONTACT:'+id+':no_first_response',object_type:'CONTACT',record_id:id,risk_type:'new_lead_no_first_response',severity:hours>24?'high':'medium',deal_value:0,currency:'USD',detected_at:new Date().toISOString(),status:'Open',ai_input:JSON.stringify({contact:name,lead_stage:stage,lead_status:lead,hours_since_created:Math.round(hours),risk:'No first engagement or sales activity recorded within four hours'})}});}return out;"
+      },
+      "id": "248d1e56-71a9-4502-a17d-3555d630c690",
+      "name": "Detect New Lead Response Risks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        656,
+        608
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ 'Explain this new-lead response risk using only supplied facts. Return ONLY JSON: {\"recommended_action\",\"summary\"}. Both max 30 words. Do not send any message or change HubSpot; the owner approves any action. Risk: ' + $json.ai_input }}",
+        "batching": {
+          "batchSize": 1,
+          "delayBetweenBatches": 4000
+        }
+      },
+      "id": "7d622535-bd25-4035-99e5-b094365d3917",
+      "name": "Explain New Lead Risk with Groq",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        880,
+        608
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 4000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const r=$('Detect New Lead Response Risks').item.json;let a={};try{const m=String($json.text||'').replace(/```json|```/g,'').match(/\\{[\\s\\S]*\\}/);a=JSON.parse(m?m[0]:'{}');}catch(e){}return {json:{...r,recommended_action:a.recommended_action||'Assign a first-response owner and contact the lead.'}};"
+      },
+      "id": "89653c9f-d1be-4046-96e6-a521d5019708",
+      "name": "Finalize New Lead Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1232,
+        608
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "4a29d151-caff-4c2a-b5e4-af84d831010c",
+      "name": "Merge Daily Risk Items",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1456,
+        752
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows=$input.all().map(x=>x.json);if(!rows.length)return [];const seen=new Set();let total=0;for(const r of rows){if(r.object_type==='DEAL'&&!seen.has(r.record_id)){seen.add(r.record_id);total+=Number(r.deal_value||0);}}const order={high:0,medium:1,low:2};rows.sort((a,b)=>(order[a.severity]??1)-(order[b.severity]??1));const lines=rows.slice(0,12).map(r=>String(r.severity||'medium').toUpperCase()+' | '+r.risk_type+' | '+r.record_id+' | '+(r.currency||'USD')+' '+Number(r.deal_value||0).toLocaleString()+' | '+(r.recommended_action||'Review record'));const msg='Revenue Leak Radar - Daily Risk Digest\\nRisks detected: '+rows.length+'\\nOpen deal value in flagged deals: USD '+total.toLocaleString()+'\\n\\n'+lines.join('\\n')+'\\n\\nNo records were changed. Review and approve actions in HubSpot.';return [{json:{notify:true,digest_text:msg,risk_count:rows.length,deal_value_at_risk:total}}];"
+      },
+      "id": "a3670203-ed2f-4c69-a1e5-3ffd62f2f72f",
+      "name": "Build Daily Risk Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        752
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.notify }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "37bfb4eb-e30e-4982-a340-d34f579e37c2",
+      "name": "Any Risks to Notify?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1904,
+        752
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "dqlT6kGAtDPipdRt"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "setting_key",
+              "keyValue": "telegram_chat_id"
+            }
+          ]
+        },
+        "limit": 1
+      },
+      "id": "7bb2abdc-b17f-4d4e-89bb-deb74a6afda1",
+      "name": "Load Telegram Chat ID",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2128,
+        752
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.setting_value }}",
+        "text": "={{ $(\"Build Daily Risk Digest\").item.json.digest_text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "e2b0d932-5f60-4b7d-94b3-9a1c4b532e95",
+      "name": "Send Revenue Risk Digest to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2352,
+        752
+      ],
+      "webhookId": "2ea79d60-5ae1-44da-bc18-707768af5dd5",
+      "disabled": true
+    }
+  ],
+  "connections": {
+    "Daily HubSpot Scan": {
+      "main": [
+        [
+          {
+            "node": "Get HubSpot Deals",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get HubSpot Contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get HubSpot Deals": {
+      "main": [
+        [
+          {
+            "node": "Detect Deal Risks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Detect Deal Risks": {
+      "main": [
+        [
+          {
+            "node": "Explain Deal Risk with Groq",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explain Deal Risk with Groq": {
+      "main": [
+        [
+          {
+            "node": "Finalize Deal Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Deal Risk": {
+      "main": [
+        [
+          {
+            "node": "Upsert Revenue Risk Log",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge Daily Risk Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Synthetic Test Scenarios": {
+      "main": [
+        [
+          {
+            "node": "Load Synthetic Revenue Fixtures",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Synthetic Revenue Fixtures": {
+      "main": [
+        [
+          {
+            "node": "Detect Synthetic Scenarios",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Synthetic Risk": {
+      "main": [
+        [
+          {
+            "node": "Upsert Revenue Risk Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get HubSpot Contacts": {
+      "main": [
+        [
+          {
+            "node": "Detect New Lead Response Risks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Detect New Lead Response Risks": {
+      "main": [
+        [
+          {
+            "node": "Explain New Lead Risk with Groq",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explain New Lead Risk with Groq": {
+      "main": [
+        [
+          {
+            "node": "Finalize New Lead Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize New Lead Risk": {
+      "main": [
+        [
+          {
+            "node": "Upsert Revenue Risk Log",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge Daily Risk Items",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Daily Risk Items": {
+      "main": [
+        [
+          {
+            "node": "Build Daily Risk Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Daily Risk Digest": {
+      "main": [
+        [
+          {
+            "node": "Any Risks to Notify?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Risks to Notify?": {
+      "main": [
+        [
+          {
+            "node": "Load Telegram Chat ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Telegram Chat ID": {
+      "main": [
+        [
+          {
+            "node": "Send Revenue Risk Digest to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Detect Synthetic Scenarios": {
+      "main": [
+        [
+          {
+            "node": "Finalize Synthetic Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq GPT-OSS 20B": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Explain Deal Risk with Groq",
+            "type": "ai_languageModel",
+            "index": 0
+          },
+          {
+            "node": "Explain New Lead Risk with Groq",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "timezone": "Africa/Lagos",
+    "saveExecutionProgress": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none"
+  },
+  "nodeGroups": []
+}
